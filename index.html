@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hand Tracking Prototype - Elastic Band</title>
+    <!-- MediaPipe dependencies -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600&display=swap" rel="stylesheet">
+    
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #050505;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            color: white;
+            font-family: 'Inter', sans-serif;
+        }
+        
+        .container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            background: radial-gradient(circle at center, #1a1a24 0%, #000000 100%);
+        }
+
+        video {
+            display: none;
+        }
+
+        canvas {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1); /* Creates a mirror effect */
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 1.5rem;
+            font-weight: 600;
+            text-align: center;
+            z-index: 10;
+            pointer-events: none;
+            background: rgba(0, 0, 0, 0.6);
+            padding: 2rem 3rem;
+            border-radius: 16px;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+            transition: opacity 0.5s ease;
+        }
+
+        .spinner {
+            width: 40px;
+            height: 40px;
+            border: 3px solid rgba(255,255,255,0.1);
+            border-top: 3px solid #00FFFF;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin: 0 auto 1rem auto;
+        }
+
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+
+        .ui-layer {
+            position: absolute;
+            top: 30px;
+            left: 40px;
+            z-index: 20;
+            pointer-events: none;
+        }
+
+        .ui-layer h1 {
+            margin: 0 0 5px 0;
+            font-size: 1.5rem;
+            font-weight: 600;
+            letter-spacing: -0.5px;
+            background: linear-gradient(90deg, #fff, #a1a1aa);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .ui-layer p {
+            margin: 0;
+            font-size: 0.95rem;
+            color: rgba(255, 255, 255, 0.6);
+            max-width: 300px;
+            line-height: 1.4;
+        }
+
+        .status {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            margin-top: 15px;
+            font-size: 0.85rem;
+            background: rgba(255, 255, 255, 0.05);
+            padding: 6px 12px;
+            border-radius: 20px;
+            border: 1px solid rgba(255,255,255,0.1);
+            backdrop-filter: blur(4px);
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            background-color: #ff3b30;
+            border-radius: 50%;
+            transition: background-color 0.3s ease;
+        }
+        
+        .status-dot.active {
+            background-color: #34c759;
+            box-shadow: 0 0 10px #34c759;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <div id="loading">
+            <div class="spinner"></div>
+            Initializing Tracking Engine...<br>
+            <span style="font-size: 0.9rem; opacity: 0.6; font-weight: 400; display: block; margin-top: 5px;">Ensure your face and hands are clearly visible</span>
+        </div>
+        <video class="input_video"></video>
+        <canvas class="output_canvas"></canvas>
+    </div>
+    
+    <div class="ui-layer">
+        <h1>Kinetic Prototype v1.0</h1>
+        <p>Raise both hands to connect an interactive elastic band between your index fingers.</p>
+        <div class="status">
+            <div class="status-dot" id="tracking-status"></div>
+            <span id="tracking-text">Awaiting hands...</span>
+        </div>
+    </div>
+
+    <script>
+        const videoElement = document.getElementsByClassName('input_video')[0];
+        const canvasElement = document.getElementsByClassName('output_canvas')[0];
+        const canvasCtx = canvasElement.getContext('2d');
+        
+        const loadingElement = document.getElementById('loading');
+        const statusDot = document.getElementById('tracking-status');
+        const statusText = document.getElementById('tracking-text');
+
+        let isFirstFrame = true;
+        
+        // Smoothed points for the elastic band
+        let smoothedPoints = {
+            p1: { x: 0, y: 0 },
+            p2: { x: 0, y: 0 }
+        };
+
+        // Utility: Linear interpolation
+        const lerp = (start, end, amt) => (1 - amt) * start + amt * end;
+
+        function drawElasticBand(p1, p2) {
+            const dx = p2.x - p1.x;
+            const dy = p2.y - p1.y;
+            const distance = Math.sqrt(dx * dx + dy * dy);
+            
+            const maxDistance = 700; // Expected max distance on screen
+            const stretchRatio = Math.min(distance / maxDistance, 1);
+            
+            // Band gets thinner as it stretches
+            const thickness = Math.max(1.5, 12 - (stretchRatio * 10));
+            
+            // Sag calculates the droop of the band. Less sag when stretched
+            const sag = (1 - stretchRatio) * 100;
+            const midX = (p1.x + p2.x) / 2;
+            const midY = (p1.y + p2.y) / 2 + sag;
+
+            // Color gradient: Cyan/Blue (relax) -> Red/Orange (tension)
+            const r = Math.floor(lerp(0, 255, Math.pow(stretchRatio, 1.5)));
+            const g = Math.floor(lerp(255, 60, stretchRatio));
+            const b = Math.floor(lerp(255, 0, stretchRatio));
+            const colorStr = `rgb(${r}, ${g}, ${b})`;
+
+            // Draw outer glow
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(p1.x, p1.y);
+            canvasCtx.quadraticCurveTo(midX, midY, p2.x, p2.y);
+            canvasCtx.lineWidth = thickness + 15;
+            canvasCtx.strokeStyle = `rgba(${r}, ${g}, ${b}, 0.2)`;
+            canvasCtx.lineCap = 'round';
+            canvasCtx.stroke();
+
+            // Draw core solid band
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(p1.x, p1.y);
+            canvasCtx.quadraticCurveTo(midX, midY, p2.x, p2.y);
+            canvasCtx.lineWidth = thickness;
+            canvasCtx.strokeStyle = colorStr;
+            canvasCtx.lineCap = 'round';
+            canvasCtx.stroke();
+            
+            // Draw connection joints (fingertips)
+            [p1, p2].forEach(p => {
+                canvasCtx.beginPath();
+                canvasCtx.arc(p.x, p.y, thickness * 1.5 + 2, 0, Math.PI * 2);
+                canvasCtx.fillStyle = '#FFFFFF';
+                canvasCtx.shadowColor = colorStr;
+                canvasCtx.shadowBlur = 15;
+                canvasCtx.fill();
+                canvasCtx.shadowBlur = 0; // reset
+            });
+        }
+
+        function onResults(results) {
+            if (isFirstFrame) {
+                loadingElement.style.opacity = '0';
+                setTimeout(() => loadingElement.style.display = 'none', 500);
+                isFirstFrame = false;
+            }
+
+            canvasElement.width = videoElement.videoWidth;
+            canvasElement.height = videoElement.videoHeight;
+            
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            
+            // Draw the webcam feed under everything so the user can see themselves
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                
+                statusDot.classList.add('active');
+                statusText.innerText = `${results.multiHandLandmarks.length} hand(s) detected`;
+
+                let indexFingers = [];
+
+                for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+                    const landmarks = results.multiHandLandmarks[i];
+                    const handLabel = results.multiHandedness[i].label; // "Left" or "Right"
+                    
+                    // Subtle premium drawing for hand skeleton
+                    drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS,
+                                 {color: 'rgba(255, 255, 255, 0.15)', lineWidth: 1.5});
+                    drawLandmarks(canvasCtx, landmarks, 
+                                {color: handLabel === 'Right' ? 'rgba(0, 255, 200, 0.5)' : 'rgba(200, 100, 255, 0.5)', lineWidth: 0, radius: 2.5});
+
+                    // Index finger tip corresponds to landmark index 8
+                    const tip = landmarks[8];
+                    indexFingers.push({
+                        x: tip.x * canvasElement.width,
+                        y: tip.y * canvasElement.height,
+                        id: handLabel
+                    });
+                }
+
+                if (indexFingers.length >= 2) {
+                    // Sort by X so we consistently assign left/right points for lerping
+                    indexFingers.sort((a, b) => a.x - b.x);
+                    
+                    let currP1 = indexFingers[0];
+                    let currP2 = indexFingers[1];
+
+                    // Initialize smoothing on first detection
+                    if (smoothedPoints.p1.x === 0 && smoothedPoints.p1.y === 0) {
+                        smoothedPoints.p1.x = currP1.x; smoothedPoints.p1.y = currP1.y;
+                        smoothedPoints.p2.x = currP2.x; smoothedPoints.p2.y = currP2.y;
+                    } else {
+                        // Blend current frame points with previous for silky smooth rendering
+                        const smoothingFactor = 0.25;
+                        smoothedPoints.p1.x = lerp(smoothedPoints.p1.x, currP1.x, smoothingFactor);
+                        smoothedPoints.p1.y = lerp(smoothedPoints.p1.y, currP1.y, smoothingFactor);
+                        smoothedPoints.p2.x = lerp(smoothedPoints.p2.x, currP2.x, smoothingFactor);
+                        smoothedPoints.p2.y = lerp(smoothedPoints.p2.y, currP2.y, smoothingFactor);
+                    }
+
+                    drawElasticBand(smoothedPoints.p1, smoothedPoints.p2);
+                } else {
+                    // Reset if we lose a hand
+                    smoothedPoints.p1 = {x: 0, y: 0};
+                    smoothedPoints.p2 = {x: 0, y: 0};
+                }
+
+            } else {
+                statusDot.classList.remove('active');
+                statusText.innerText = "Awaiting hands...";
+                smoothedPoints.p1 = {x: 0, y: 0};
+                smoothedPoints.p2 = {x: 0, y: 0};
+            }
+            
+            canvasCtx.restore();
+        }
+
+        // Initialize MediaPipe Hands
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1, // Balance between performance and accuracy
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+        
+        hands.onResults(onResults);
+
+        // Start Webcam
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+        
+        camera.start()
+            .then(() => {
+                console.log("Camera engine connected.");
+            })
+            .catch((err) => {
+                console.error("Camera access failed: ", err);
+                loadingElement.innerHTML = `
+                    <div style="color: #ff3b30; margin-bottom: 10px;">Camera Access Denied</div>
+                    <span style="font-size: 0.9rem; opacity: 0.8; font-weight: 400;">
+                        Please allow webcam permissions in your browser to use the interactive prototype.
+                    </span>
+                `;
+            });
+    </script>
+</body>
+</html>
